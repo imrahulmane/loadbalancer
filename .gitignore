@@ -9,3 +9,6 @@
 # IDE
 .vscode/
 .idea/
+
+# Personal learning notes (not for upstream)
+notes/
