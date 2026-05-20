@@ -2,10 +2,10 @@ package main
 
 import (
 	"fmt"
-	"loadbalancer/balancer"
+	"github.com/imrahulmane/loadbalancer/balancer"
 )
 
-func main()  {
+func main() {
 	servers := []string{
 		"localhost:9001",
 		"localhost:9002",

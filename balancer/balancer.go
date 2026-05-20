@@ -4,68 +4,179 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-type LoadBalancer struct {
-	servers 		[]string
-	currentIndex 	int
-	mu 				sync.Mutex
+type ServerState int
 
-	healthy			map[string]bool
-	healthyMu		sync.RWMutex
+const (
+	StateHealthy ServerState = iota
+	StateSuspect
+	StateUnhealthy
+)
+
+func (s ServerState) String() string {
+	switch s {
+	case StateHealthy:
+		return "HEALTHY"
+	case StateSuspect:
+		return "SUSPECT"
+	case StateUnhealthy:
+		return "UNHEALTHY"
+	default:
+		return "UNKNOWN"
+	}
 }
 
-func NewLoadBalancer(servers []string) *LoadBalancer{
+const (
+	FailureThreshold = 3
+	SuccessThreshold = 2
+)
 
-	healthy := make(map[string]bool)
+type backendState struct {
+	state                ServerState
+	consecutiveFailures  int32
+	consecutiveSuccesses int32
+}
+
+type LoadBalancer struct {
+	servers      []string
+	currentIndex int
+	mu           sync.Mutex
+
+	backends map[string]*backendState
+	stateMu  sync.RWMutex
+}
+
+func NewLoadBalancer(servers []string) *LoadBalancer {
+
+	backends := make(map[string]*backendState)
 
 	for _, server := range servers {
-		healthy[server] = true
+		backends[server] = &backendState{state: StateHealthy}
 	}
 
 	return &LoadBalancer{
-		servers: 		servers,
-		currentIndex: 	0,
-		healthy: 		healthy,
+		servers:      servers,
+		currentIndex: 0,
+		backends:     backends,
 	}
 }
 
-func (lb *LoadBalancer) isHealthy(server string) bool{
-	lb.healthyMu.RLock()
-	defer lb.healthyMu.RUnlock()
-	return lb.healthy[server]
-}
+func (lb *LoadBalancer) transition(server string, newState ServerState) {
+	lb.stateMu.Lock()
+	defer lb.stateMu.Unlock()
 
-func (lb *LoadBalancer) setHealthy(server string, status bool){
-	lb.healthyMu.Lock()
-	defer lb.healthyMu.Unlock()
-	lb.healthy[server] = status
-}
+	bs := lb.backends[server]
+	oldState := bs.state
 
-func (lb *LoadBalancer) checkHealth(server string){
-	//try to connect with the server
-	conn, err := net.DialTimeout("tcp", server,2*time.Second)
+	if !isValidTransition(oldState, newState) {
+		return //illegal transition -- ignore
+	}
 
-	if err != nil {
-		//failed to connect - server is unhealthy
-		if lb.isHealthy(server) {
-			//log unhealthy only if it's status changed
-			fmt.Printf("Server %s marked as UNHEALTHY: %v\n", server, err)
-		}
-		lb.setHealthy(server, false)
+	if oldState == newState {
 		return
 	}
 
-	//Successfully connected now close the connection
-	conn.Close()
+	bs.state = newState
 
-	if !lb.isHealthy(server) {
-		//log only when status changed
-		fmt.Printf("Server %s marked as HEALTHY\n", server)
+	if newState == StateUnhealthy {
+		atomic.StoreInt32(&bs.consecutiveSuccesses, 0)
 	}
 
-	lb.setHealthy(server, true)
+	if newState == StateSuspect {
+		atomic.StoreInt32(&bs.consecutiveFailures, 0)
+	}
+
+	if newState == StateHealthy {
+		atomic.StoreInt32(&bs.consecutiveFailures, 0)
+		atomic.StoreInt32(&bs.consecutiveSuccesses, 0)
+	}
+
+	fmt.Printf("Server %s: %s -> %s\n", server, oldState, newState)
+}
+
+func isValidTransition(from, to ServerState) bool {
+	switch from {
+	case StateHealthy:
+		return to == StateSuspect || to == StateUnhealthy
+	case StateSuspect:
+		return to == StateHealthy || to == StateUnhealthy
+	case StateUnhealthy:
+		return to == StateHealthy
+	}
+	return false
+}
+
+func (lb *LoadBalancer) recordFailure(server string) {
+	bs := lb.backends[server]
+	newCount := atomic.AddInt32(&bs.consecutiveFailures, 1)
+
+	if newCount == FailureThreshold {
+		lb.transition(server, StateSuspect)
+	}
+}
+
+func (lb *LoadBalancer) recordSuccess(server string) {
+	bs := lb.backends[server]
+	atomic.StoreInt32(&bs.consecutiveFailures, 0)
+}
+
+func (lb *LoadBalancer) getState(server string) ServerState {
+	lb.stateMu.RLock()
+	defer lb.stateMu.RUnlock()
+	return lb.backends[server].state
+}
+
+func (lb *LoadBalancer) handleProbeFailure(server string) {
+	bs := lb.backends[server]
+
+	// Reset recovery streak on any probe failure
+	atomic.StoreInt32(&bs.consecutiveSuccesses, 0)
+
+	// Transition to UNHEALTHY
+	lb.transition(server, StateUnhealthy)
+}
+
+func (lb *LoadBalancer) handleProbeSuccess(server string) {
+	bs := lb.backends[server]
+	currentState := lb.getState(server)
+
+	switch currentState {
+	case StateHealthy:
+		return;
+	case StateSuspect:
+		// 1 Successful probe is enough to clear suspicion
+		lb.transition(server, StateHealthy)
+	case StateUnhealthy:
+		// Need M=2 consecutive success for recovery
+		newCount := atomic.AddInt32(&bs.consecutiveSuccesses, 1)
+		if newCount == SuccessThreshold {
+			lb.transition(server, StateHealthy)
+		}
+	}
+}
+
+func (lb *LoadBalancer) isHealthy(server string) bool {
+	lb.stateMu.RLock()
+	defer lb.stateMu.RUnlock()
+	return lb.backends[server].state == StateHealthy
+}
+
+
+func (lb *LoadBalancer) checkHealth(server string) {
+	//try to connect with the server
+	conn, err := net.DialTimeout("tcp", server, 2*time.Second)
+
+	if err != nil {
+		fmt.Printf("Active probe failed for %s: %v\n", server, err)
+		lb.handleProbeFailure(server)
+		return
+	}
+
+	conn.Close()
+	lb.handleProbeSuccess(server)
 }
 
 func (lb *LoadBalancer) startHealthChecker() {
@@ -89,17 +200,17 @@ func (lb *LoadBalancer) getNextServer() string {
 	// startIndex := lb.currentIndex
 	attempts := 0
 
-	for attempts < len(lb.servers){
+	for attempts < len(lb.servers) {
 		server := lb.servers[lb.currentIndex]
 		lb.currentIndex = (lb.currentIndex + 1) % len(lb.servers)
 
 		if lb.isHealthy(server) {
 			return server
 		}
-		
+
 		attempts++
 	}
-	
+
 	return ""
 }
 

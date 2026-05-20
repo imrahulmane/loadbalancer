@@ -1,0 +1,11 @@
+# Compiled binary
+/loadbalancer
+
+# Go build artifacts
+*.exe
+*.test
+*.out
+
+# IDE
+.vscode/
+.idea/
