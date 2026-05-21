@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sync"
@@ -47,6 +48,7 @@ type LoadBalancer struct {
 
 	backends map[string]*backendState
 	stateMu  sync.RWMutex
+	wg       sync.WaitGroup
 }
 
 func NewLoadBalancer(servers []string) *LoadBalancer {
@@ -145,7 +147,7 @@ func (lb *LoadBalancer) handleProbeSuccess(server string) {
 
 	switch currentState {
 	case StateHealthy:
-		return;
+		return
 	case StateSuspect:
 		// 1 Successful probe is enough to clear suspicion
 		lb.transition(server, StateHealthy)
@@ -164,7 +166,6 @@ func (lb *LoadBalancer) isHealthy(server string) bool {
 	return lb.backends[server].state == StateHealthy
 }
 
-
 func (lb *LoadBalancer) checkHealth(server string) {
 	//try to connect with the server
 	conn, err := net.DialTimeout("tcp", server, 2*time.Second)
@@ -179,16 +180,22 @@ func (lb *LoadBalancer) checkHealth(server string) {
 	lb.handleProbeSuccess(server)
 }
 
-func (lb *LoadBalancer) startHealthChecker() {
+func (lb *LoadBalancer) startHealthChecker(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
 
 	fmt.Println("Health checker started (checking every second)")
 
-	for range ticker.C {
-		fmt.Println("Running health checks...")
-
-		for _, server := range lb.servers {
-			lb.checkHealth(server)
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Println("Health checker stopping, Context cancelled")
+			return
+		case <-ticker.C:
+			fmt.Println("Running health checks...")
+			for _, server := range lb.servers {
+				lb.checkHealth(server)
+			}
 		}
 	}
 }
@@ -214,7 +221,7 @@ func (lb *LoadBalancer) getNextServer() string {
 	return ""
 }
 
-func (lb *LoadBalancer) Start(address string) error {
+func (lb *LoadBalancer) Start(ctx context.Context, address string) error {
 	listener, err := net.Listen("tcp", address)
 
 	if err != nil {
@@ -227,16 +234,50 @@ func (lb *LoadBalancer) Start(address string) error {
 	fmt.Printf("Forwarding to backends: %v\n", lb.servers)
 
 	//start health checker in background
-	go lb.startHealthChecker()
+	go lb.startHealthChecker(ctx)
+
+	//Listener closer goroutine -- closes listener when context is cancelled
+	go func() {
+		<-ctx.Done()
+		fmt.Println("Shutdown signal received, closing listener...")
+		listener.Close()
+	}()
 
 	for {
 		conn, err := listener.Accept()
 
 		if err != nil {
+			// Differentiate we asked to shutdown from real errors
+			if ctx.Err() != nil {
+				fmt.Println("Context cancelled, shutting down, No longer accepting connections")
+				break
+			}
+
 			fmt.Println("Error accepting connection:", err)
 			continue
 		}
 
-		go handleConnection(conn, lb)
+		lb.wg.Add(1)
+		go func() {
+			defer lb.wg.Done()
+			handleConnection(conn, lb)
+		}()
 	}
+
+	fmt.Println("Draining in-flight connections...")
+	done := make(chan struct{})
+	go func() {
+		lb.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-time.After(30 * time.Second):
+		fmt.Println("Drain timeout: forcing exit with in-flight connections")
+		break
+	case <-done:
+		fmt.Println("All connections drained, shutting down...")
+	}
+
+	return nil
 }

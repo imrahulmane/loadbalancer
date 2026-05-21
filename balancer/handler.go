@@ -33,7 +33,7 @@ func handleConnection(clientConn net.Conn, lb *LoadBalancer) {
 
 	//copy data bidirectionally
 	go io.Copy(backendConn, clientConn) //Go routing - client --> Backend
-	io.Copy(clientConn, backendConn) //backend -> cliend 
+	io.Copy(clientConn, backendConn)    //backend -> cliend
 }
 
 func send502Response(conn net.Conn) {
